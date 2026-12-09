@@ -1,0 +1,47 @@
+name: MaterialX regression verification
+on:
+  push:
+    branches: ['test/materialx-include-regression']
+permissions:
+  contents: read
+jobs:
+  materialx:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch the project's pinned GLM version
+        run: git clone --depth 1 --branch 1.0.1 https://github.com/g-truc/glm.git /tmp/posestudio-glm
+      - name: Compile and run actual MaterialX test tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          compile() {
+            g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread \
+              -DGLM_FORCE_RADIANS -DGLM_FORCE_DEPTH_ZERO_TO_ONE \
+              -isystem /tmp/posestudio-glm -Itools/common -Isrc/viewport/scene -Isrc/viewport/util \
+              tools/materialx/check_materialx.cpp src/viewport/scene/materialxfile.cpp \
+              src/viewport/scene/materialxml.cpp src/viewport/scene/materialparams.cpp \
+              src/viewport/scene/materialoverlay.cpp -o "$1"
+          }
+          compile /tmp/materialx-fixed
+          /tmp/materialx-fixed | tee /tmp/materialx-fixed.log
+          git worktree add --detach /tmp/posestudio-before 35cdfa860da6b77130b0b8177ecf386a247edf9b
+          cp tools/materialx/check_materialx.cpp /tmp/posestudio-before/tools/materialx/check_materialx.cpp
+          cd /tmp/posestudio-before
+          compile /tmp/materialx-before
+          set +e
+          /tmp/materialx-before | tee /tmp/materialx-before.log
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" -gt 0
+          test "$status" -lt 128
+          echo "Baseline failed with the new path checks; corrected reader passed."
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: materialx-test-logs
+          path: /tmp/materialx-*.log
