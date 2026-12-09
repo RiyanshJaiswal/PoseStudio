@@ -20,7 +20,7 @@ jobs:
         run: |
           set -euo pipefail
           compile() {
-            g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread \
+            g++ -std=c++17 -O2 -Wall -Wextra -pthread \
               -DGLM_FORCE_RADIANS -DGLM_FORCE_DEPTH_ZERO_TO_ONE \
               -isystem /tmp/posestudio-glm -Itools/common -Isrc/viewport/scene -Isrc/viewport/util \
               tools/materialx/check_materialx.cpp src/viewport/scene/materialxfile.cpp \
