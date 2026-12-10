@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Ion Hatzithomas and the PoseStudio contributors.
+# Licensed under the GNU AGPL v3 with the additional terms in LICENSE-ADDITIONAL-TERMS.txt.
+name: MaterialX graphical verification with Mesa
+on:
+  push:
+    branches: [test/materialx-mesa-graphical]
+permissions:
+  contents: read
+jobs:
+  graphical:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Verify original PR source
+        run: git diff --exit-code bba50aece2ca525dc298bf8471c7a4d513e482be HEAD -- . ':!.github/workflows/materialx-mesa-test.yml'
+      - name: Install software Vulkan and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev vulkan-tools mesa-vulkan-drivers glslc xvfb xauth libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-render-util0 libxcb-image0 libxcb-xinerama0 libxcb-xkb1 libgl-dev libegl-dev libx11-dev libx11-xcb-dev libxrandr-dev libxxf86vm-dev libwayland-dev ninja-build
+          icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
+          test -n "$icd"
+          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+      - name: Verify Mesa Vulkan device before building
+        run: |
+          xvfb-run -a vulkaninfo --summary | tee "$RUNNER_TEMP/vulkan-summary.txt"
+          grep -Ei 'llvmpipe|lavapipe' "$RUNNER_TEMP/vulkan-summary.txt"
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.10.3'
+          arch: linux_gcc_64
+          modules: qtimageformats
+          cache: true
+      - name: Configure application
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" -DPOSESTUDIO_WITH_CYCLES=OFF
+      - name: Build application
+        run: cmake --build build --target PoseStudio --parallel 2
+      - name: Generate identical nested MaterialX test assets
+        run: |
+          python tools/materials/make_test_assets.py gui-assets
+          python - <<'PY'
+          from pathlib import Path
+          import shutil
+          assets = Path("gui-assets").resolve()
+          root = assets / "include_case"
+          nested = root / "library" / "nested"
+          (nested / "maps").mkdir(parents=True, exist_ok=True)
+          shutil.copyfile(assets / "tex_red.png", nested / "color.png")
+          shutil.copyfile(assets / "tex_rough.png", nested / "maps" / "rough.png")
+          (root / "root.mtlx").write_text("""<materialx version="1.38" xmlns:xi="http://www.w3.org/2001/XInclude" fileprefix="wrong/">
+            <xi:include href="library/outer.mtlx" />
+            <surfacematerial name="Maps" type="material"><input name="surfaceshader" type="surfaceshader" nodename="NestedMaps" /></surfacematerial>
+          </materialx>""", encoding="utf-8")
+          (root / "library" / "outer.mtlx").write_text("""<materialx version="1.38" xmlns:xi="http://www.w3.org/2001/XInclude" fileprefix="other/">
+            <xi:include href="nested/maps.mtlx" />
+          </materialx>""", encoding="utf-8")
+          (nested / "maps.mtlx").write_text("""<materialx version="1.38">
+            <image name="local" type="color3"><input name="file" type="filename" value="color.png" /></image>
+            <image name="prefixed" type="color3" fileprefix="maps/"><input name="file" type="filename" value="rough.png" /></image>
+            <standard_surface name="NestedMaps" type="surfaceshader">
+              <input name="base" type="float" value="1" />
+              <input name="base_color" type="color3" nodename="local" />
+              <input name="specular_roughness" type="float" nodename="prefixed" />
+            </standard_surface>
+          </materialx>""", encoding="utf-8")
+          (assets / "nested_import.txt").write_text("""wait 10
+          select 0
+          expect zones == 6
+          view front
+          zone Chalk
+          lookat 2.75 0.5 0 0.62
+          wait 5
+          shot before_import
+          applymaterial include_case/root.mtlx Maps
+          expect matfile.ok == 1
+          expect matfile.materials == 1
+          expect matfile.missing == 0
+          expect matfile.relocated == 0
+          expect mattex.basecolor == 2
+          expect mattex.roughness == 2
+          wait 5
+          shot after_import
+          savematerial nested.psm noicon
+          expect matfile.ok == 1
+          expect matfile.copied == 2
+          """, encoding="utf-8")
+          PY
+          python -m pip install Pillow
+      - name: Exercise actual application import under Xvfb
+        timeout-minutes: 12
+        run: |
+          mkdir -p gui-results
+          export POSESTUDIO_IK_SCRIPT="$(realpath gui-assets/nested_import.txt)"
+          export POSESTUDIO_IK_SCRIPT_OUT="$(realpath gui-results)"
+          export POSESTUDIO_IK_SCRIPT_ASSETS="$(realpath gui-assets)"
+          export POSESTUDIO_TAB=Materials
+          export POSESTUDIO_NO_PING=1 POSESTUDIO_NO_UPDATE_CHECK=1
+          export QT_FORCE_STDERR_LOGGING=1 QT_QPA_PLATFORM=xcb
+          export QT_LOGGING_RULES='qt.vulkan=true'
+          timeout --kill-after=10s 600s xvfb-run -a -s '-screen 0 1280x900x24' stdbuf -oL -eL ./build/PoseStudio "$(realpath gui-assets/showcase.gltf)" 2>&1 | tee gui-results/raw.txt
+          grep -F '[ikscript] done' gui-results/raw.txt
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib
+          from PIL import Image, ImageChops
+          p = Path("gui-results")
+          before = Image.open(p / "before_import.png").convert("RGB")
+          after = Image.open(p / "after_import.png").convert("RGB")
+          assert before.size == after.size
+          assert ImageChops.difference(before, after).getbbox() is not None
+          assets = Path("gui-assets/include_case/library/nested")
+          digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+          saved = {digest(x) for x in p.rglob("*.png")}
+          for source in (assets / "color.png", assets / "maps/rough.png"):
+              assert digest(source) in saved, f"Expected included texture not saved: {source}"
+          print("Both included textures saved byte-identically; viewport changed.")
+          PY
+      - name: Upload graphical evidence and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mesa-graphical-verification
+          path: |
+            gui-results/
+            ${{ runner.temp }}/vulkan-summary.txt
+          if-no-files-found: warn
