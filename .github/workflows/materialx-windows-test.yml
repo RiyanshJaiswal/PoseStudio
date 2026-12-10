@@ -81,3 +81,113 @@ jobs:
         run: |
           ctest --test-dir build -C Release -R '^materialx-check$' --verbose --no-tests=error
           if ($LASTEXITCODE -ne 0) { throw 'MaterialX check failed' }
+
+      - name: Locate software Vulkan driver
+        shell: pwsh
+        run: |
+          $roots = @("$env:ProgramFiles\Google\Chrome\Application", ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)') + '\Google\Chrome\Application'), "$env:LOCALAPPDATA\Google\Chrome\Application")
+          $icd = $roots | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem $_ -Recurse -Filter vk_swiftshader_icd.json -ErrorAction SilentlyContinue } | Select-Object -First 1
+          if (-not $icd) {
+            npx --yes playwright install chromium
+            if ($LASTEXITCODE -ne 0) { throw 'Chromium installation failed' }
+            $icd = Get-ChildItem "$env:LOCALAPPDATA\ms-playwright" -Recurse -Filter vk_swiftshader_icd.json -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if (-not $icd) { throw 'No software Vulkan ICD available; graphical check cannot run' }
+          "VK_DRIVER_FILES=$($icd.FullName)" >> $env:GITHUB_ENV
+          "VK_ICD_FILENAMES=$($icd.FullName)" >> $env:GITHUB_ENV
+          Write-Host "Using software Vulkan ICD $($icd.FullName)"
+      - name: Generate nested MaterialX test assets
+        shell: pwsh
+        run: |
+          python tools/materials/make_test_assets.py gui-assets
+          if ($LASTEXITCODE -ne 0) { throw 'Asset generation failed' }
+          @'
+          from pathlib import Path
+          import shutil
+          assets = Path("gui-assets").resolve()
+          root = assets / "include_case"
+          nested = root / "library" / "nested"
+          (nested / "maps").mkdir(parents=True, exist_ok=True)
+          shutil.copyfile(assets / "tex_red.png", nested / "color.png")
+          shutil.copyfile(assets / "tex_rough.png", nested / "maps" / "rough.png")
+          (root / "root.mtlx").write_text("""<materialx version="1.38" xmlns:xi="http://www.w3.org/2001/XInclude" fileprefix="wrong/">
+            <xi:include href="library/outer.mtlx" />
+            <surfacematerial name="Maps" type="material"><input name="surfaceshader" type="surfaceshader" nodename="NestedMaps" /></surfacematerial>
+          </materialx>""", encoding="utf-8")
+          (root / "library" / "outer.mtlx").write_text("""<materialx version="1.38" xmlns:xi="http://www.w3.org/2001/XInclude" fileprefix="other/">
+            <xi:include href="nested/maps.mtlx" />
+          </materialx>""", encoding="utf-8")
+          (nested / "maps.mtlx").write_text("""<materialx version="1.38">
+            <image name="local" type="color3"><input name="file" type="filename" value="color.png" /></image>
+            <image name="prefixed" type="color3" fileprefix="maps/"><input name="file" type="filename" value="rough.png" /></image>
+            <standard_surface name="NestedMaps" type="surfaceshader">
+              <input name="base" type="float" value="1" />
+              <input name="base_color" type="color3" nodename="local" />
+              <input name="specular_roughness" type="float" nodename="prefixed" />
+            </standard_surface>
+          </materialx>""", encoding="utf-8")
+          (assets / "nested_import.txt").write_text("""wait 10
+          select 0
+          expect zones == 6
+          view front
+          zone Chalk
+          lookat 2.75 0.5 0 0.62
+          wait 5
+          shot before_import
+          applymaterial include_case/root.mtlx Maps
+          expect matfile.ok == 1
+          expect matfile.materials == 1
+          expect matfile.missing == 0
+          expect matfile.relocated == 0
+          expect mattex.basecolor == 2
+          expect mattex.roughness == 2
+          wait 5
+          shot after_import
+          savematerial nested.psm noicon
+          expect matfile.ok == 1
+          expect matfile.copied == 2
+          """, encoding="utf-8")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Nested fixture generation failed' }
+          python -m pip install Pillow
+          if ($LASTEXITCODE -ne 0) { throw 'Pillow install failed' }
+      - name: Run graphical nested import regression
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          export PATH="$(cygpath -u "$QT_ROOT_DIR")/bin:$PATH"
+          export POSESTUDIO_TEST_FIGURE="$(pwd)/gui-assets/showcase.gltf"
+          export POSESTUDIO_IK_SCRIPT_ASSETS="$(pwd)/gui-assets"
+          export POSESTUDIO_EXE="$(pwd)/build/Release/PoseStudio.exe"
+          export POSESTUDIO_TAB=Materials
+          bash tools/ikscripts/run.sh gui-assets/nested_import.txt gui-results
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            cat gui-results/unfinished.txt gui-results/log.txt 2>/dev/null || true
+            exit "$rc"
+          fi
+          test -s gui-results/before_import.png && test -s gui-results/after_import.png || exit 1
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib
+          from PIL import Image, ImageChops
+          p = Path("gui-results")
+          before = Image.open(p / "before_import.png").convert("RGB")
+          after = Image.open(p / "after_import.png").convert("RGB")
+          assert before.size == after.size
+          assert ImageChops.difference(before, after).getbbox() is not None, "Viewport did not change"
+          assets = Path("gui-assets/include_case/library/nested")
+          digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+          saved = {digest(x) for x in p.rglob("*.png")}
+          for source in (assets / "color.png", assets / "maps/rough.png"):
+              assert digest(source) in saved, f"Expected included texture not saved: {source}"
+          print("Both included textures saved byte-identically; viewport changed.")
+          PY
+      - name: Upload graphical test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: materialx-graphical-test-evidence
+          path: gui-results/
+          if-no-files-found: warn
+          retention-days: 7
