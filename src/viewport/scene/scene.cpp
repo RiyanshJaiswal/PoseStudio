@@ -528,6 +528,13 @@ void Scene::recordTransparent(VkCommandBuffer cmd, const Camera& camera, uint32_
     // translucent object imported first before a figure's eye behind it, and a bind-pose
     // key mis-ordered the shells of a figure lying on its back.
     const glm::vec3 camPos = camera.position();
+    const bool orthographic = camera.projectionIsOrthographic();
+    glm::vec3 forward(0.0f);
+    if (orthographic) {
+        // Parallel rays sort by view depth. Distance from the eye also includes sideways offsets.
+        const glm::mat4 view = camera.view();
+        forward = -glm::vec3(view[0][2], view[1][2], view[2][2]);
+    }
     m_transparentScratch.clear();
     for (const std::unique_ptr<Model>& model : m_models) {
         for (const Mesh* mesh : model->transparentMeshes()) {
@@ -535,12 +542,13 @@ void Scene::recordTransparent(VkCommandBuffer cmd, const Camera& camera, uint32_
                 continue;
             }
             const glm::vec3 d = model->posedCentroid(*mesh) - camPos;
-            m_transparentScratch.push_back({glm::dot(d, d), model.get(), mesh});
+            const float sortKey = orthographic ? glm::dot(forward, d) : glm::dot(d, d);
+            m_transparentScratch.push_back({sortKey, model.get(), mesh});
         }
     }
     std::sort(m_transparentScratch.begin(), m_transparentScratch.end(),
               [](const TransparentDraw& a, const TransparentDraw& b) {
-                  return a.distSq > b.distSq; // farthest first
+                  return a.sortKey > b.sortKey; // back to front
               });
     const VulkanPipeline& transparent = m_pipelines->transparent();
     const VulkanPipeline& transmitMultiply = m_pipelines->transmitMultiply();

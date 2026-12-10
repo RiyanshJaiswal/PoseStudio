@@ -652,7 +652,7 @@ private:
     // The transparent pass's per-frame sort list (every model's transparent meshes together,
     // farthest first), kept as a member so the per-frame sort allocates nothing.
     struct TransparentDraw {
-        float       distSq;
+        float       sortKey;
         Model*      model;
         const Mesh* mesh;
     };
