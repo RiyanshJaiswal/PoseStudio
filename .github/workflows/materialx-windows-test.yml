@@ -1,0 +1,81 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (C) 2026 Ion Hatzithomas and the PoseStudio contributors.
+# Licensed under the GNU AGPL v3 with the additional terms in LICENSE-ADDITIONAL-TERMS.txt.
+name: MaterialX Windows verification
+on:
+  push:
+    branches: [test/materialx-windows-build]
+permissions:
+  contents: read
+env:
+  QT_VERSION: '6.10.3'
+  VULKAN_SDK_VERSION: '1.4.350.0'
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify contribution source
+        shell: pwsh
+        run: |
+          git diff --exit-code bba50aece2ca525dc298bf8471c7a4d513e482be HEAD -- . ':!.github/workflows/materialx-windows-test.yml'
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected source changes' }
+      - name: Install Qt ${{ env.QT_VERSION }}
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: win64_msvc2022_64
+          # qtimageformats adds the webp/tiff image plugins so asset thumbnails
+          # and HDRI previews in every common format decode at runtime.
+          modules: qtimageformats
+          cache: true
+
+      - name: Install Vulkan SDK ${{ env.VULKAN_SDK_VERSION }}
+        shell: pwsh
+        run: |
+          # LunarG serves an SDK installer by version under two spellings of the
+          # file name; try both so a rename upstream doesn't break releases.
+          $urls = @(
+            "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/vulkan_sdk.exe",
+            "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/vulkan-sdk.exe"
+          )
+          $installer = Join-Path $env:RUNNER_TEMP 'vulkan_sdk.exe'
+          $downloaded = $false
+          foreach ($url in $urls) {
+            curl.exe -fSL -o $installer $url
+            if ($LASTEXITCODE -eq 0) { $downloaded = $true; break }
+          }
+          if (-not $downloaded) { throw "Could not download the Vulkan SDK $env:VULKAN_SDK_VERSION installer." }
+          # Documented silent-install invocation for the LunarG SDK installer.
+          # It installs to C:\VulkanSDK\<version>, which the build finds on its
+          # own (cmake/Dependencies.cmake globs C:/VulkanSDK/* when VULKAN_SDK is
+          # not set).
+          Start-Process -Wait -FilePath $installer -ArgumentList `
+            '--accept-licenses', '--default-answer', '--confirm-command', 'install'
+          if (-not (Test-Path "C:\VulkanSDK\$env:VULKAN_SDK_VERSION\Bin\glslc.exe")) {
+            throw "The Vulkan SDK installer left no C:\VulkanSDK\$env:VULKAN_SDK_VERSION\Bin\glslc.exe."
+          }
+
+
+      - name: Configure standard Windows application
+        shell: pwsh
+        run: |
+          cmake -B build "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR" -DPOSESTUDIO_WITH_CYCLES=OFF
+          if ($LASTEXITCODE -ne 0) { throw 'Configure failed' }
+      - name: Build application and test tools
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          if (-not (Test-Path build/Release/PoseStudio.exe)) { throw 'Application missing' }
+      - name: Run all registered tests
+        shell: pwsh
+        run: |
+          ctest --test-dir build -C Release --output-on-failure --no-tests=error --timeout 900
+          if ($LASTEXITCODE -ne 0) { throw 'CTest failed' }
+      - name: Run MaterialX regression with verbose output
+        shell: pwsh
+        run: |
+          ctest --test-dir build -C Release -R '^materialx-check$' --verbose --no-tests=error
+          if ($LASTEXITCODE -ne 0) { throw 'MaterialX check failed' }
